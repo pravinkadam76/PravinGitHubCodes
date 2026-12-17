@@ -1,0 +1,93 @@
+#include "../PocketGPT/lan_dashboard.h"
+#include <assert.h>
+#include <iostream>
+#include <fstream>
+std::map<std::string,std::vector<uint8_t>> Preferences::blobs;
+std::map<std::string,String> Preferences::strings;
+bool Preferences::failWrite=false;
+bool WebServer::listening=false;
+std::vector<MockRequest> WebServer::requests;
+std::vector<MockResponse> WebServer::responses;
+String WebServer::csrf;
+bool DNSServer::active=false;
+
+int tones=0,apiAttempts=0,changes=0;
+static bool tone(uint8_t volume){assert(volume==88&&Provision::prefs.volume==92);++tones;return true;}
+static String api(){assert(WiFi.getMode()==WIFI_STA&&Dashboard::active);++apiAttempts;return "PASS: test session";}
+static void change(){++changes;}
+void tick(){Dashboard::service(true,tone,api,change);}
+void submit(int method,const char *path,std::map<std::string,String> fields,int expected){
+  WebServer::requests.push_back({method,path,fields});
+  tick();assert(WebServer::responses.back().code==expected);
+}
+int main(int argc,char **argv){
+  using namespace Provision;
+  assert(load()&&!configured&&validAdminPassword(lanPassword)&&lanPassword.length()==24&&lanPassword!=setupPassword);
+  String password=lanPassword;
+  assert(load()&&lanPassword==password);
+  Credentials c={};c.version=CREDENTIAL_VERSION;strcpy(c.ssid,"HomeWiFi");strcpy(c.password,"test-wifi-secret");strcpy(c.apiKey,"sk-test-inactive-secret");
+  assert(store(c,defaultVoiceSettings()));
+  WiFi.mode(WIFI_STA);tick();
+  assert(Dashboard::active&&WebServer::listening&&MDNS.active&&MDNS.service);
+  auto &s=Dashboard::server;
+  s.host="evil.example";
+  submit(HTTP_GET,"/",{},403);
+  s.host="192.168.1.42:80";
+  s.peer.ip=IPAddress(192,168,2,8);
+  submit(HTTP_GET,"/",{},403);
+  s.peer.ip=IPAddress(192,168,1,77);
+  submit(HTTP_GET,"/",{},401);
+  s.auth="Basic xxx";s.authentic=true;
+  submit(HTTP_GET,"/",{},401);
+  s.auth="Digest placeholder";s.authentic=false;
+  submit(HTTP_GET,"/",{},401);
+  s.authentic=true;
+  s.host="pocketgpt.local";
+  submit(HTTP_GET,"/",{},200);
+  std::string html=s.body.c_str();
+  for(const char *hidden:{(const char*)c.password,(const char*)c.apiKey,password.c_str(),setupPassword.c_str()})
+    assert(html.find(hidden)==std::string::npos);
+  assert(html.find("75%")!=std::string::npos&&html.find("fetch('/status'")!=std::string::npos);
+  if(argc>1){std::ofstream f(argv[1]);f<<html;}
+  assert(std::string(page("csrf","nonce","").c_str()).find(password.c_str())!=std::string::npos);
+  submit(HTTP_GET,"/status",{},200);
+  assert(std::string(s.body.c_str()).find("192.168.1.42")!=std::string::npos);
+  submit(HTTP_POST,"/speaker",{{"volume","88"},{"csrf","invalid"}},403);
+  assert(tones==0);
+  std::map<std::string,String> voice={{"csrf",Dashboard::csrf},{"volume","92"},{"mic_gain","3"},{"voice","cedar"},{"response_length","2"},{"model","1"},{"assistant_name","Pravin's <AI>"}};
+  auto injected=voice;injected["api"]="sk-other-invalid";
+  submit(HTTP_POST,"/save",injected,400);
+  assert(prefs.volume==75);
+  auto invalid=voice;invalid["volume"]="101";
+  submit(HTTP_POST,"/save",invalid,400);
+  Preferences::failWrite=true;submit(HTTP_POST,"/save",voice,500);Preferences::failWrite=false;
+  assert(prefs.volume==75&&changes==0);
+  submit(HTTP_POST,"/save",voice,303);
+  assert(prefs.volume==92&&changes==1&&strcmp(settings.apiKey,c.apiKey)==0&&strcmp(settings.password,c.password)==0);
+  assert(load()&&prefs.volume==92&&prefs.modelChoice==1&&!strcmp(selectedModel(prefs),"gpt-realtime-1.5")&&prefs.micGain==3&&!strcmp(prefs.voice,"cedar"));
+  submit(HTTP_POST,"/speaker",{{"csrf",Dashboard::csrf},{"volume","88"}},200);
+  assert(tones==1&&prefs.volume==92);
+  submit(HTTP_POST,"/api-test",{{"csrf",Dashboard::csrf}},303);
+  assert(Dashboard::actionPending()&&apiAttempts==0);
+  submit(HTTP_POST,"/restart",{{"csrf",Dashboard::csrf}},409);
+  delay(1300);tick();
+  assert(!Dashboard::actionPending()&&apiAttempts==1&&Dashboard::report=="PASS: test session");
+  submit(HTTP_GET,"/status",{},200);
+  assert(std::string(s.body.c_str()).find("gpt-realtime-1.5")!=std::string::npos);
+  assert(std::string(s.body.c_str()).find("PASS: test session")!=std::string::npos);
+  submit(HTTP_POST,"/api-test",{{"csrf",Dashboard::csrf}},303);
+  WiFi.connected=false;tick();assert(!Dashboard::active&&!WebServer::listening&&!MDNS.active);
+  WiFi.connected=true;tick();assert(Dashboard::active&&!Dashboard::actionPending());
+  String previousToken=Dashboard::csrf;
+  WiFi.ip=IPAddress(192,168,1,43);tick();assert(Dashboard::active&&Dashboard::csrf!=previousToken);
+  s.host="192.168.1.42";submit(HTTP_GET,"/",{},403);
+  s.host="192.168.1.43";submit(HTTP_POST,"/restart",{{"csrf",previousToken}},403);
+  WiFi.mode(WIFI_AP);tick();assert(!Dashboard::active&&!WebServer::listening);
+  WiFi.mode(WIFI_STA);tick();assert(Dashboard::active);
+  submit(HTTP_POST,"/restart",{{"csrf",Dashboard::csrf}},200);
+  delay(1300);tick();assert(ESP.restarts==1&&!Dashboard::active&&!MDNS.active);
+  Preferences::strings.erase("lan_pass");Preferences::failWrite=true;
+  assert(load()&&configured&&lanPassword.length()==0);
+  tick();assert(!Dashboard::active);
+  std::cout<<"LAN dashboard mocked routing: authentication, subnet/Host, CSRF, credential isolation, validation, persistence, queued API test/restart, disconnect/IP change/AP isolation passed.\n";
+}

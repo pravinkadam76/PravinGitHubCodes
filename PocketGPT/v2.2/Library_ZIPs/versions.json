@@ -1,0 +1,5 @@
+[
+  {"name":"WebSockets","version":"2.6.1","file":"WebSockets-2.6.1.zip","url":"https://downloads.arduino.cc/libraries/github.com/Links2004/WebSockets-2.6.1.zip"},
+  {"name":"ArduinoJson","version":"6.21.5","file":"ArduinoJson-6.21.5.zip","url":"https://downloads.arduino.cc/libraries/github.com/bblanchon/ArduinoJson-6.21.5.zip"},
+  {"name":"Adafruit NeoPixel","version":"1.12.5","file":"Adafruit_NeoPixel-1.12.5.zip","url":"https://downloads.arduino.cc/libraries/github.com/adafruit/Adafruit_NeoPixel-1.12.5.zip"}
+]
