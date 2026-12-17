@@ -1,0 +1,423 @@
+/* PocketGPT v2.2 Standalone - original M5Stack ATOM Echo.
+ * Arduino ESP32 core 2.0.17; direct authenticated TLS WebSocket.
+ * No gateway. Private prototype: key remains extractable from flash.
+ */
+#include <Arduino.h>
+#include <WiFi.h>
+#include <LittleFS.h>
+#include <Adafruit_NeoPixel.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include <driver/i2s.h>
+#include <mbedtls/base64.h>
+#include <time.h>
+#include <math.h>
+#include <esp_heap_caps.h>
+#include "config.h"
+#include "trust_roots.h"
+#include "setup_portal.h"
+constexpr int BUTTON=39, LED=27, BCLK=19, WS=33, DOUT=22, DIN=23;
+constexpr uint32_t MAX_RECORD=16000*2*12, MIN_RECORD=8000;
+constexpr i2s_port_t PORT=I2S_NUM_0;
+const char *RECORD_FILE="/pocket.pcm";
+Adafruit_NeoPixel pixel(1, LED, NEO_GRB+NEO_KHZ800);
+bool i2sActive=false, fsReady=false;
+const char *stage="boot";
+uint32_t stageAt=0;
+void markStage(const char *name){
+  stage=name;stageAt=millis();
+  Serial.printf("[%lu ms] [%s] heap=%lu largest=%lu\n",(unsigned long)stageAt,stage,
+      (unsigned long)ESP.getFreeHeap(),
+      (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+}
+bool failStage(const char *why){
+  Serial.printf("[FAIL] %s after %lu ms: %s\n",stage,(unsigned long)(millis()-stageAt),why);
+  return false;
+}
+
+
+int16_t mono[512], stereo[1024];
+
+void color(uint8_t r,uint8_t g,uint8_t b) { pixel.setPixelColor(0,pixel.Color(r,g,b)); pixel.show(); }
+void errorFlash(const char *message) {
+  Serial.println(message);
+  for(int i=0;i<3;i++){ color(255,0,0); delay(180); color(0,0,0); delay(140); }
+}
+void stopAudio(){
+  if(i2sActive){ i2s_driver_uninstall(PORT); i2sActive=false; }
+  pinMode(DOUT,OUTPUT); digitalWrite(DOUT,LOW);
+}
+bool startAudio(bool mic){
+  stopAudio();
+  i2s_config_t c={};
+  c.mode=(i2s_mode_t)(I2S_MODE_MASTER | (mic?(I2S_MODE_RX|I2S_MODE_PDM):I2S_MODE_TX));
+  c.sample_rate=mic?16000:24000;
+  c.bits_per_sample=I2S_BITS_PER_SAMPLE_16BIT;
+  c.channel_format=mic?I2S_CHANNEL_FMT_ONLY_RIGHT:I2S_CHANNEL_FMT_RIGHT_LEFT;
+  c.communication_format=I2S_COMM_FORMAT_STAND_I2S;
+  c.intr_alloc_flags=ESP_INTR_FLAG_LEVEL1;
+  c.dma_buf_count=6; c.dma_buf_len=256;
+  c.use_apll=false; c.tx_desc_auto_clear=!mic;
+  esp_err_t err=i2s_driver_install(PORT,&c,0,nullptr);
+  if(err!=ESP_OK){Serial.printf("[I2S] install: %s\n",esp_err_to_name(err));return false;}
+  i2sActive=true;
+  i2s_pin_config_t p={};
+  p.mck_io_num=I2S_PIN_NO_CHANGE;
+  p.bck_io_num=mic?I2S_PIN_NO_CHANGE:BCLK;
+  p.ws_io_num=WS;
+  p.data_out_num=mic?I2S_PIN_NO_CHANGE:DOUT;
+  p.data_in_num=mic?DIN:I2S_PIN_NO_CHANGE;
+  err=i2s_set_pin(PORT,&p);
+  if(err==ESP_OK)err=i2s_set_clk(PORT,c.sample_rate,I2S_BITS_PER_SAMPLE_16BIT,mic?I2S_CHANNEL_MONO:I2S_CHANNEL_STEREO);
+  if(err!=ESP_OK){Serial.printf("[I2S] pin/clock: %s\n",esp_err_to_name(err));stopAudio();return false;}
+  if(!mic) i2s_zero_dma_buffer(PORT);
+  return true;
+}
+int16_t clamp16(int32_t v){return (int16_t)(v>32767?32767:(v< -32768?-32768:v));}
+
+// 18 seconds of 24kHz mono PCM; bounded flash storage, no PSRAM required.
+constexpr size_t MAX_REPLY=18*24000*2;
+constexpr size_t MAX_EVENT=48*1024;
+const char *REPLY_FILE="/reply.pcm";
+WebSocketsClient ws;
+String headers, fragments;
+File reply;
+size_t replyBytes=0;
+bool socketUp=false, ready=false, failed=false, done=false, receiving=false;
+bool truncated=false, fragmenting=false, committed=false, sessionCreated=false, cleared=false;
+uint32_t sessionStarted=0, turns=0;
+static uint8_t decoded[768]; // decode 1024 base64 chars at a time
+static int16_t upsampled[768];
+static unsigned char encoded[2052];
+static char eventOut[2150];
+
+bool sendEvent(const char *s){
+  if(!socketUp || !ws.sendTXT(s)){failed=true;return failStage("WebSocket send failed");}
+  return true;
+}
+void handleEvent(uint8_t *data,size_t len){
+  if(!data || !len || len>MAX_EVENT){failed=true;failStage("Missing or oversized WebSocket event");return;}
+  // Filter all irrelevant fields; writable input allows zero-copy parsing.
+  StaticJsonDocument<512> filter;
+  filter["type"]=true; filter["delta"]=true;
+  filter["response"]["status"]=true; filter["error"]["code"]=true;
+  filter["response"]["status_details"]["reason"]=true;
+  filter["response"]["status_details"]["error"]["code"]=true;
+  // Transcript deltas may be parsed but are not logged or played.
+  StaticJsonDocument<1024> doc;
+  auto parse=deserializeJson(doc,(char*)data,len,DeserializationOption::Filter(filter),DeserializationOption::NestingLimit(20));
+  if(parse){
+    failed=true;Serial.printf("[JSON] %s, event bytes=%lu\n",parse.c_str(),(unsigned long)len);return;
+  }
+  const char *type=doc["type"]|"";
+  if(!strcmp(type,"session.created")){sessionCreated=true;Serial.println("[API] session.created");return;}
+  if(!strcmp(type,"session.updated")){ready=true;Serial.println("[API] session.updated");return;}
+  if(!strcmp(type,"input_audio_buffer.cleared")){cleared=true;Serial.println("[API] audio buffer cleared");return;}
+  if(!strcmp(type,"input_audio_buffer.committed")){committed=true;Serial.println("[API] audio buffer committed");return;}
+  if(!strcmp(type,"error")){
+    Serial.printf("[API] error code: %.100s\n",doc["error"]["code"]|"unknown");
+    failed=true;return;
+  }
+  if(!receiving)return;
+  if(!strcmp(type,"response.output_audio.delta")){
+    const char *b64=doc["delta"]|""; size_t len64=strlen(b64);
+    if(!len64 || len64%4){failed=true;failStage("Invalid audio base64 length");return;}
+    bool first=(replyBytes==0);
+    // Decode bounded, 4-aligned chunks instead of allocating a large PCM buffer.
+    for(size_t i=0;i<len64;i+=1024){
+      size_t take=min((size_t)1024,len64-i),n=0;
+      int err=mbedtls_base64_decode(decoded,sizeof(decoded),&n,(const unsigned char*)b64+i,take);
+      if(err || (n&1)){failed=true;Serial.printf("[AUDIO] decode error=%d bytes=%lu\n",err,(unsigned long)n);return;}
+      size_t keep=min(n,MAX_REPLY-replyBytes);
+      if(keep && reply.write(decoded,keep)!=keep){failed=true;failStage("Reply storage write failed");return;}
+      replyBytes+=keep;if(keep<n)truncated=true;
+    }
+    if(first && replyBytes)Serial.println("[API] First response audio received");
+  } else if(!strcmp(type,"response.created")){
+    Serial.println("[API] response.created");
+  } else if(!strcmp(type,"response.done")){
+    const char *status=doc["response"]["status"]|"unknown";
+    Serial.printf("[API] response.done status=%.40s reason=%.80s code=%.100s\n",status,
+      doc["response"]["status_details"]["reason"]|"none",
+      doc["response"]["status_details"]["error"]["code"]|"none");
+    if(strcmp(status,"completed") && strcmp(status,"incomplete")){failed=true;}
+    if(!strcmp(status,"incomplete"))truncated=true;
+    done=true;
+  }
+}
+void onSocket(WStype_t type,uint8_t *data,size_t len){
+  switch(type){
+    case WStype_CONNECTED:
+      socketUp=true;ready=false;sessionCreated=false;sessionStarted=millis();
+      Serial.printf("[WSS] Connected; heap=%lu\n",(unsigned long)ESP.getFreeHeap());break;
+    case WStype_DISCONNECTED:
+      if(socketUp || receiving){failed=true;Serial.println("[WSS] connection closed");}
+      socketUp=false;ready=false;sessionCreated=false;fragmenting=false;fragments="";break;
+    case WStype_TEXT: handleEvent(data,len);break;
+    case WStype_FRAGMENT_TEXT_START:
+      fragments=""; fragmenting=true;
+      if(len>MAX_EVENT || !fragments.concat((const char*)data,len)){failed=true;fragmenting=false;failStage("Fragment buffer limit/allocation");}break;
+    case WStype_FRAGMENT: case WStype_FRAGMENT_FIN:
+      if(fragmenting){
+        if(len>MAX_EVENT-fragments.length() || !fragments.concat((const char*)data,len)){failed=true;fragmenting=false;fragments="";failStage("Fragment buffer limit/allocation");break;}
+        if(type==WStype_FRAGMENT_FIN){handleEvent((uint8_t*)&fragments[0],fragments.length());fragmenting=false;fragments="";}
+      }break;
+    case WStype_ERROR: failed=true;Serial.println("[WSS] transport/protocol error (payload not logged)");break;
+    default:break;
+  }
+}
+void closeSession(){receiving=false;socketUp=false;ws.disconnect();ready=false;sessionCreated=false;fragmenting=false;fragments=String();}
+bool waitFor(bool &flag,uint32_t timeout){
+  uint32_t start=millis();
+  while(!flag && !failed && millis()-start<timeout && WiFi.status()==WL_CONNECTED){ws.loop();delay(1);}
+  if(flag && !failed)return true;
+  if(failed)return failStage("API/transport/parse error; see preceding log");
+  if(WiFi.status()!=WL_CONNECTED)return failStage("Wi-Fi disconnected");
+  return failStage("Timed out waiting for server event");
+}
+bool ensureSession(){
+  if(socketUp && ready && !failed && millis()-sessionStarted<40UL*60*1000){Serial.println("[API] Reusing existing session");return true;}
+  closeSession(); failed=false;
+  markStage("NTP");
+  // A valid clock is required for certificate expiry verification.
+  if(time(nullptr)<1700000000){configTime(0,0,"pool.ntp.org","time.google.com");uint32_t t=millis();while(time(nullptr)<1700000000 && millis()-t<15000)delay(100);}
+  if(time(nullptr)<1700000000)return failStage("NTP failed; TLS not attempted");
+  Serial.printf("[NTP] clock valid; RSSI=%d dBm\n",WiFi.RSSI());
+  markStage("DNS");
+  IPAddress resolved;
+  if(!WiFi.hostByName("api.openai.com",resolved))return failStage("DNS lookup failed");
+  Serial.println("[DNS] api.openai.com resolved");
+  markStage("WSS_CONNECT");
+  headers=String("Authorization: Bearer ")+Provision::settings.apiKey+"\r\n";
+  ws.beginSslWithCA("api.openai.com",443,"/v1/realtime?model=" OPENAI_MODEL,TRUST_ROOTS,"");
+  ws.setExtraHeaders(headers.c_str());
+  ws.setReconnectInterval(2500);
+  if(!waitFor(socketUp,30000))return false;
+  markStage("SESSION_CREATED");
+  if(!waitFor(sessionCreated,15000))return false;
+  markStage("SESSION_UPDATE");
+  const char *session=R"JSON({"type":"session.update","session":{"type":"realtime","output_modalities":["audio"],"instructions":"You are PocketGPT, a helpful private voice assistant for )JSON" OWNER_NAME R"JSON(. Reply in the language spoken by the user, including English, Hindi or Marathi. Keep replies under 35 words unless essential. Be accurate, do not pretend to have live web access. You are speaking using an AI-generated voice.","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"turn_detection":null},"output":{"format":{"type":"audio/pcm","rate":24000},"voice":")JSON" OPENAI_VOICE R"JSON("}},"max_output_tokens":400}})JSON";
+  if(!sendEvent(session) || !waitFor(ready,20000))return false;
+  Serial.println("[API] Session ready");
+  return true;
+}
+
+bool recordQuestion(){
+  markStage("MIC_RECORD");
+  LittleFS.remove(RECORD_FILE);
+  File f=LittleFS.open(RECORD_FILE,"w");
+  if(!f || !startAudio(true)){if(f)f.close();return false;}
+  color(0,0,255);uint32_t total=0,start=millis();bool ok=true;int32_t peak=0;uint32_t clipped=0;uint64_t absSum=0;
+  while(digitalRead(BUTTON)==LOW && total<MAX_RECORD && millis()-start<12500){
+    size_t got=0;size_t want=min((uint32_t)sizeof(mono),MAX_RECORD-total);
+    if(i2s_read(PORT,mono,want,&got,pdMS_TO_TICKS(100))!=ESP_OK){ok=false;break;}
+    got &= ~((size_t)1);
+    for(size_t j=0;j<got/2;j++){
+      int32_t v=(int32_t)mono[j]*MIC_GAIN;
+      if(v>32767 || v< -32768)clipped++;
+      mono[j]=clamp16(v);
+      int32_t mag=abs((int32_t)mono[j]);if(mag>peak)peak=mag;absSum+=mag;
+    }
+    if(got && f.write((uint8_t*)mono,got)!=got){ok=false;break;}
+    total+=got;
+    // Network is serviced after recording so TLS delays cannot break microphone timing.
+  }
+  f.close();stopAudio();
+  if(total>=MAX_RECORD)color(255,110,0);
+  while(digitalRead(BUTTON)==LOW)delay(15);
+  Serial.printf("[MIC] Recorded %lu bytes (%lu ms), peak=%ld mean_abs=%lu clipped=%lu\n",
+    (unsigned long)total,(unsigned long)(total/32),(long)peak,
+    (unsigned long)(total?absSum/(total/2):0),(unsigned long)clipped);
+  if(peak<100)Serial.println("[MIC] Warning: very low signal; check microphone/channel and speak near device");
+  return ok && total>=MIN_RECORD;
+}
+// 16k -> 24k: linear interpolation, using one look-ahead sample across blocks.
+bool uploadRecording(){
+  File f=LittleFS.open(RECORD_FILE,"r");if(!f)return false;
+  size_t pos=0, available=0;
+  auto nextSample=[&](int16_t &v)->bool{
+    if(pos>=available){available=f.read((uint8_t*)mono,sizeof(mono))/2;pos=0;}
+    if(!available)return false;
+    v=mono[pos++];return true;
+  };
+  int16_t a=0,b=0,c=0;bool haveA=nextSample(a);
+  size_t count=0;bool ok=haveA;uint32_t sent=0,events=0;
+  while(ok && haveA){
+    upsampled[count++]=a;
+    if(!nextSample(b)){haveA=false;} // final odd sample: floor(N*1.5) output length
+    else {
+      haveA=nextSample(c);if(!haveA)c=b;
+      upsampled[count++]=(int16_t)(((int32_t)a+2*(int32_t)b)/3);
+      upsampled[count++]=(int16_t)((2*(int32_t)b+(int32_t)c)/3);
+      a=c;
+    }
+    if(count==768 || !haveA){
+      size_t out=0;
+      if(mbedtls_base64_encode(encoded,sizeof(encoded),&out,(uint8_t*)upsampled,count*2)){ok=false;break;}
+      int n=snprintf(eventOut,sizeof(eventOut),"{\"type\":\"input_audio_buffer.append\",\"audio\":\"%.*s\"}",(int)out,(const char*)encoded);
+      if(n<=0 || n>=(int)sizeof(eventOut) || !sendEvent(eventOut)){ok=false;break;}
+      sent+=count*2;events++;
+      count=0;ws.loop();delay(1);if(failed || !socketUp)ok=false;
+    }
+  }
+  f.close();Serial.printf("[UPLOAD] PCM24k bytes=%lu events=%lu\n",(unsigned long)sent,(unsigned long)events);
+  return ok && sent>0;
+}
+bool playback(){
+  markStage("PLAYBACK");
+  File f=LittleFS.open(REPLY_FILE,"r");if(!f || !startAudio(false)){if(f)f.close();return false;}
+  color(145,0,200);bool ok=true;int32_t prevX=0,prevY=0;
+  while(f.available()){
+    size_t n=f.read((uint8_t*)mono,sizeof(mono));if(!n || (n&1)){ok=false;break;}
+    for(size_t j=0;j<n/2;j++){
+      // DC blocker (~19 Hz cutoff), then conservative speaker gain.
+      int32_t x=mono[j];int32_t y=x-prevX+prevY*995/1000;prevX=x;prevY=y;
+      int16_t sample=clamp16((int32_t)clamp16(y)*SPEAKER_PERCENT/100);
+      stereo[j*2]=stereo[j*2+1]=sample;
+    }
+    size_t w=0;if(i2s_write(PORT,stereo,n*2,&w,pdMS_TO_TICKS(1000))!=ESP_OK || w!=n*2){ok=false;break;}
+  }
+  memset(stereo,0,sizeof(stereo));for(int k=0;k<3;k++){size_t w=0;i2s_write(PORT,stereo,sizeof(stereo),&w,pdMS_TO_TICKS(100));}
+  delay(100);stopAudio();f.close();return ok;
+}
+bool askOpenAI(){
+  color(255,110,0);
+  if(!ensureSession())return false;
+  markStage("AUDIO_CLEAR");cleared=false;
+  if(!sendEvent("{\"type\":\"input_audio_buffer.clear\"}") || !waitFor(cleared,15000))return false;
+  markStage("AUDIO_UPLOAD");
+  if(!uploadRecording())return failStage("Could not send microphone recording");
+  LittleFS.remove(RECORD_FILE);
+  markStage("AUDIO_COMMIT");committed=false;
+  if(!sendEvent("{\"type\":\"input_audio_buffer.commit\"}") || !waitFor(committed,20000))return false;
+  markStage("RESPONSE");
+  LittleFS.remove(REPLY_FILE);reply=LittleFS.open(REPLY_FILE,"w");if(!reply)return failStage("Cannot create reply file");
+  replyBytes=0;truncated=false;done=false;receiving=true;
+  bool ok=sendEvent("{\"type\":\"response.create\"}") && waitFor(done,90000);
+  receiving=false;reply.close();
+  if(!ok)return false;
+  if(!replyBytes)return failStage("Server completed without PCM audio");
+  if(truncated)Serial.println("[API] Reply reached configured output limit");
+  Serial.printf("[API] Received %lu PCM bytes\n",(unsigned long)replyBytes);
+  ok=playback();LittleFS.remove(REPLY_FILE);if(truncated)closeSession();
+  if(!ok)return failStage("Speaker or reply file error");
+  Serial.println("[PASS] Voice turn finished");
+  return true;
+}
+// Low-amplitude, short, faded sine-wave tone. No full-scale square wave/DC/noise.
+void speakerTest(){
+  closeSession();markStage("SPEAKER_TEST");
+  if(!startAudio(false)){errorFlash("Speaker I2S start failed");return;}
+  color(145,0,200);bool ok=true;
+  for(int offset=0;offset<7200 && ok;offset+=240){
+    for(int j=0;j<240;j++){
+      int i=offset+j;float env=1.0f;
+      if(i<480)env=i/480.0f;else if(i>=6720)env=(7199-i)/480.0f;
+      int16_t v=(int16_t)(2600.0f*env*sinf(6.283185307f*600.0f*i/24000.0f));
+      stereo[2*j]=stereo[2*j+1]=v;
+    }
+    size_t n=0;ok=i2s_write(PORT,stereo,240*4,&n,pdMS_TO_TICKS(500))==ESP_OK && n==240*4;
+  }
+  memset(stereo,0,sizeof(stereo));
+  for(int i=0;i<3;i++){size_t n=0;i2s_write(PORT,stereo,sizeof(stereo),&n,pdMS_TO_TICKS(100));}
+  delay(100);stopAudio();
+  Serial.println(ok?"[SPEAKER] Tone data sent; confirm it was audible":"[SPEAKER] I2S write failed");
+}
+void microphoneTest(){
+  closeSession();markStage("MIC_TEST");
+  Serial.println("[MIC_TEST] Speak toward the microphone for the next two seconds");
+  if(!startAudio(true)){errorFlash("Microphone I2S start failed");return;}
+  color(0,0,255);uint32_t start=millis(),samples=0;uint64_t sum=0;int32_t peak=0;bool ok=true;
+  while(millis()-start<2000){
+    size_t n=0;esp_err_t e=i2s_read(PORT,mono,sizeof(mono),&n,pdMS_TO_TICKS(100));
+    if(e!=ESP_OK){ok=false;break;}
+    for(size_t i=0;i<n/2;i++){int32_t v=abs((int32_t)mono[i]);if(v>peak)peak=v;sum+=v;samples++;}
+  }
+  stopAudio();
+  Serial.printf("[MIC_TEST] %s samples=%lu raw_peak=%ld mean_abs=%lu (not uploaded)\n",ok?"read finished":"read failed",
+    (unsigned long)samples,(long)peak,(unsigned long)(samples?sum/samples:0));
+  if(peak<100)Serial.println("[MIC_TEST] Very low signal; repeat close to microphone");
+}
+void serviceSerial(){
+  if(!Serial.available())return;
+  int cmd=Serial.read();
+  if(cmd=='t' || cmd=='T')speakerTest();
+  else if(cmd=='m' || cmd=='M')microphoneTest();
+  else if(cmd=='c' || cmd=='C'){
+    closeSession();color(255,110,0);
+    if(WiFi.status()!=WL_CONNECTED)Serial.println("[TEST] Wi-Fi not connected");
+    else if(ensureSession())Serial.println("[TEST] API session accepted (no audio generated; billing on generation not tested)");
+    else Serial.println("[TEST] API connection failed; see stage log");
+    closeSession();
+  }else if(cmd=='h' || cmd=='H'){
+    markStage("HEALTH");Serial.printf("[HEALTH] WiFi=%d RSSI=%d flash=%lu PSRAM=%lu\n",(int)WiFi.status(),WiFi.RSSI(),
+       (unsigned long)ESP.getFlashChipSize(),(unsigned long)ESP.getPsramSize());
+  }
+}
+// Setup access is intentionally physical: hold the front button at power-on
+// for three seconds. Normal push-to-talk remains unchanged.
+bool forceSetupAtBoot(){
+  if(digitalRead(BUTTON)!=LOW)return false;
+  uint32_t start=millis();
+  while(digitalRead(BUTTON)==LOW && millis()-start<3000)delay(20);
+  bool force=digitalRead(BUTTON)==LOW;
+  if(force){color(255,150,0);while(digitalRead(BUTTON)==LOW)delay(20);}
+  return force;
+}
+bool fallbackUsed=false;
+void openSetup(){
+  fallbackUsed=true;
+  closeSession();stopAudio();color(255,150,0);
+  Provision::runPortal();
+  if(Provision::configured)Provision::startStation();
+  else color(255,0,0);
+}
+void setup(){
+  Serial.begin(115200);pinMode(BUTTON,INPUT);
+  Serial.printf("\nPocketGPT v2.2 | chip=%s rev=%d flash=%lu PSRAM=%lu\n",ESP.getChipModel(),ESP.getChipRevision(),
+      (unsigned long)ESP.getFlashChipSize(),(unsigned long)ESP.getPsramSize());
+  markStage("BOOT");
+  pixel.begin();pixel.setBrightness(35);color(0,180,180);stopAudio();
+  bool forced=forceSetupAtBoot();
+  WiFi.persistent(false);WiFi.mode(WIFI_STA);
+  if(!Provision::load()){Provision::configured=false;Provision::setupPassword="";errorFlash("NVS setup storage failed");return;}
+  // Setup password is unique per device and printed only in setup mode.
+  ws.onEvent(onSocket);
+  if(forced || !Provision::configured){openSetup();}
+  else {
+    Provision::startStation();
+    if(!Provision::awaitStation())openSetup();
+  }
+  fsReady=LittleFS.begin(true);
+  if(fsReady){LittleFS.remove(RECORD_FILE);LittleFS.remove(REPLY_FILE);fsReady=LittleFS.totalBytes()>=MAX_REPLY+65536;}
+  if(!fsReady){errorFlash("LittleFS unavailable or partition too small");return;}
+  Serial.println("PocketGPT v2.2: hold button to speak when green; hold at power-on for setup.");
+  Serial.println("Serial commands: t = speaker tone, m = mic test, c = API session test, h = heap/Wi-Fi health.");
+  Serial.printf("[FS] total=%lu used=%lu\n",(unsigned long)LittleFS.totalBytes(),(unsigned long)LittleFS.usedBytes());
+}
+void loop(){
+  static uint32_t reconnectAt=0,disconnectedAt=0;
+  serviceSerial();
+  if(!Provision::configured){
+    color(255,0,0);
+    if(Provision::setupPassword.length()==16 && digitalRead(BUTTON)==LOW){while(digitalRead(BUTTON)==LOW)delay(20);openSetup();}
+    delay(100);return;
+  }
+  if(!fsReady || turns>=MAX_TURNS_PER_BOOT){color(255,0,0);delay(500);return;}
+  if(WiFi.status()!=WL_CONNECTED){
+    if(socketUp)closeSession();color(0,180,180);
+    if(!disconnectedAt)disconnectedAt=millis();
+    if(!fallbackUsed && millis()-disconnectedAt>=45000){fallbackUsed=true;openSetup();}
+    if(millis()-reconnectAt>15000){reconnectAt=millis();WiFi.reconnect();}delay(50);return;
+  }
+  disconnectedAt=0;fallbackUsed=false;
+  if(socketUp){ws.loop();if(failed || !socketUp || millis()-sessionStarted>40UL*60*1000)closeSession();}
+  color(0,180,0);
+  if(digitalRead(BUTTON)==LOW){delay(35);if(digitalRead(BUTTON)==LOW){
+    if(recordQuestion()){
+      ++turns;if(!askOpenAI()){closeSession();errorFlash("OpenAI request failed; check serial diagnostics");}
+    }else errorFlash("Recording too short or failed");
+    LittleFS.remove(RECORD_FILE);LittleFS.remove(REPLY_FILE);
+  }}
+  delay(15);
+}
