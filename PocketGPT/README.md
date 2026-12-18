@@ -1,6 +1,6 @@
 # PocketGPT for M5Stack ATOM Echo
 
-Each release is self-contained. Start with [v2.11](v2.11/START_HERE.md) for RAM-based voice playback, wake-word detection and OLED support. Open `PocketGPT/PocketGPT.ino` inside the chosen release and keep the neighboring headers together.
+Each release is self-contained. Use [v2.12](v2.12/START_HERE.md) for dashboard microphone mute and a solid red LED while muted. [v2.11](v2.11/START_HERE.md) remains the stable baseline. Open `PocketGPT/PocketGPT.ino` inside the chosen release and keep the neighboring headers together.
 
 | Release | Main change |
 | --- | --- |
@@ -12,5 +12,6 @@ Each release is self-contained. Start with [v2.11](v2.11/START_HERE.md) for RAM-
 | [2.6](v2.6/START_HERE.md) | Wake word and OLED, corrected package |
 | [2.7](v2.7/START_HERE.md) | Adaptive wake detection, enrollment, local wake test and diagnostics |
 | [2.11](v2.11/START_HERE.md) | RAM audio queue, separate speaker task and [playback diagnostics](v2.11/LATENCY_TEST.md) |
+| [2.12](v2.12/START_HERE.md) | Persistent microphone mute, solid red LED and optional OLED indicator |
 
 Use the supplied library download scripts for dependencies. Keep Wi-Fi passwords and API keys out of source control. Device flash can contain credentials.
